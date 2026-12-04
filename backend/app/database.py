@@ -1,9 +1,12 @@
 import json
+import math
 import random
 import uuid
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
+from threading import Lock
 from typing import Any, Dict, Iterable, Iterator, List, Optional
 
 from sqlalchemy import (
@@ -19,18 +22,21 @@ from sqlalchemy import (
     Table,
     Text,
     create_engine,
+    event,
     func,
     inspect,
     select,
 )
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import QueuePool
 
 from app.config import get_settings
 
 
 APP_METADATA = MetaData()
 BUSINESS_METADATA = MetaData()
+_initialization_lock = Lock()
 
 
 app_sessions = Table(
@@ -125,8 +131,9 @@ payments = Table(
 
 
 def normalize_database_url(url: Optional[str]) -> str:
+    url = url.strip() if url else None
     if not url:
-        return "sqlite:///./text2sql_demo.db"
+        return "sqlite:///" + str(Path(__file__).resolve().parents[1] / "text2sql_demo.db").replace("\\", "/")
     if url.startswith("postgres://"):
         return "postgresql+psycopg://" + url[len("postgres://") :]
     if url.startswith("postgresql://"):
@@ -138,9 +145,28 @@ def build_engine() -> Engine:
     settings = get_settings()
     url = normalize_database_url(settings.database_url)
     connect_args: Dict[str, Any] = {}
+    engine_options: Dict[str, Any] = {}
     if url.startswith("sqlite"):
         connect_args["check_same_thread"] = False
-    return create_engine(url, pool_pre_ping=True, connect_args=connect_args)
+        # One shared, serialized connection keeps in-memory databases alive across
+        # FastAPI worker threads without overlapping transactions on one connection.
+        if make_url(url).database in {None, "", ":memory:"}:
+            engine_options.update(poolclass=QueuePool, pool_size=1, max_overflow=0)
+    elif url.startswith("postgresql"):
+        connect_args["connect_timeout"] = 10
+        if make_url(url).drivername == "postgresql+psycopg":
+            # Shared transaction poolers can assign a different server session
+            # between transactions, so server-side prepared statements cannot persist.
+            connect_args["prepare_threshold"] = None
+    engine = create_engine(url, pool_pre_ping=True, connect_args=connect_args, **engine_options)
+    if engine.dialect.name == "sqlite":
+        @event.listens_for(engine, "connect")
+        def configure_sqlite(dbapi_connection, _connection_record):
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys = ON")
+            cursor.execute("PRAGMA busy_timeout = 15000")
+            cursor.close()
+    return engine
 
 
 ENGINE = build_engine()
@@ -160,22 +186,42 @@ def get_db_session() -> Iterator[Session]:
         session.close()
 
 
-def to_json(data: Any) -> str:
-    def default(value: Any) -> Any:
-        if isinstance(value, (datetime, date)):
-            return value.isoformat()
-        if isinstance(value, Decimal):
-            return float(value)
+def json_safe(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(key): json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(item) for item in value]
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return None
+        if value.copy_abs() > 9007199254740991:
+            return str(value)
+        number = float(value)
+        return number if Decimal(str(number)) == value else str(value)
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return "0x" + bytes(value).hex()
+    if isinstance(value, int) and not isinstance(value, bool) and abs(value) > 9007199254740991:
         return str(value)
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if hasattr(value, "tolist"):
+        return json_safe(value.tolist())
+    return str(value)
 
-    return json.dumps(data, default=default)
+
+def to_json(data: Any) -> str:
+    return json.dumps(json_safe(data), allow_nan=False)
 
 
 def from_json(raw: Optional[str], fallback: Any) -> Any:
     if not raw:
         return fallback
     try:
-        return json.loads(raw)
+        return json.loads(raw, parse_constant=lambda _value: None)
     except json.JSONDecodeError:
         return fallback
 
@@ -201,7 +247,10 @@ def get_session_memory(db: Session, session_id: str) -> Dict[str, Any]:
 
 
 def update_session_memory(db: Session, session_id: str, question: str, sql: Optional[str], status: str) -> None:
-    memory = get_session_memory(db, session_id)
+    row = db.execute(
+        select(app_sessions.c.memory_json).where(app_sessions.c.id == session_id).with_for_update()
+    ).first()
+    memory = from_json(row[0], {}) if row else {}
     turns = memory.setdefault("turns", [])
     turns.append(
         {
@@ -219,12 +268,17 @@ def update_session_memory(db: Session, session_id: str, question: str, sql: Opti
 
 
 def init_database() -> None:
-    APP_METADATA.create_all(ENGINE)
-    BUSINESS_METADATA.create_all(ENGINE)
-    with get_db_session() as db:
-        region_count = db.execute(select(func.count()).select_from(regions)).scalar_one()
-        if region_count == 0:
-            seed_business_data(db)
+    with _initialization_lock, ENGINE.begin() as connection:
+        if ENGINE.dialect.name == "postgresql":
+            connection.exec_driver_sql("SELECT pg_advisory_xact_lock(718392640)")
+        elif ENGINE.dialect.name == "sqlite":
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+        APP_METADATA.create_all(connection)
+        BUSINESS_METADATA.create_all(connection)
+        with Session(bind=connection) as db:
+            region_count = db.execute(select(func.count()).select_from(regions)).scalar_one()
+            if region_count == 0:
+                seed_business_data(db)
 
 
 def seed_business_data(db: Session) -> None:
@@ -261,7 +315,7 @@ def seed_business_data(db: Session) -> None:
     db.execute(customers.insert(), customer_rows)
     db.execute(products.insert(), product_rows)
 
-    random.seed(42)
+    rng = random.Random(42)
     order_rows: List[Dict[str, Any]] = []
     payment_rows: List[Dict[str, Any]] = []
     start = date(2026, 1, 4)
@@ -270,13 +324,13 @@ def seed_business_data(db: Session) -> None:
 
     product_lookup = {row["id"]: row for row in product_rows}
     for order_id in range(1, 73):
-        product_id = random.randint(1, len(product_rows))
-        customer_id = random.randint(1, len(customer_rows))
-        quantity = random.randint(1, 9)
-        order_date = start + timedelta(days=random.randint(0, 300))
+        product_id = rng.randint(1, len(product_rows))
+        customer_id = rng.randint(1, len(customer_rows))
+        quantity = rng.randint(1, 9)
+        order_date = start + timedelta(days=rng.randint(0, 300))
         unit_price = product_lookup[product_id]["unit_price"]
-        total_amount = round(quantity * unit_price * random.choice([0.9, 1.0, 1.0, 1.1]), 2)
-        status = random.choice(statuses)
+        total_amount = round(quantity * unit_price * rng.choice([0.9, 1.0, 1.0, 1.1]), 2)
+        status = rng.choice(statuses)
         order_rows.append(
             {
                 "id": order_id,
@@ -289,14 +343,14 @@ def seed_business_data(db: Session) -> None:
             }
         )
         payment_status = "paid" if status == "paid" else ("failed" if status == "cancelled" else "pending")
-        payment_date = order_date + timedelta(days=random.randint(0, 12)) if payment_status == "paid" else None
+        payment_date = order_date + timedelta(days=rng.randint(0, 12)) if payment_status == "paid" else None
         payment_rows.append(
             {
                 "id": order_id,
                 "order_id": order_id,
                 "payment_date": payment_date,
                 "amount": total_amount,
-                "method": random.choice(methods),
+                "method": rng.choice(methods),
                 "status": payment_status,
             }
         )
@@ -341,12 +395,7 @@ def rows_to_dicts(rows: Iterable[Any]) -> List[Dict[str, Any]]:
         mapping = row._mapping if hasattr(row, "_mapping") else row
         normalized: Dict[str, Any] = {}
         for key, value in mapping.items():
-            if isinstance(value, Decimal):
-                normalized[key] = float(value)
-            elif isinstance(value, (datetime, date)):
-                normalized[key] = value.isoformat()
-            else:
-                normalized[key] = value
+            normalized[key] = json_safe(value)
         results.append(normalized)
     return results
 

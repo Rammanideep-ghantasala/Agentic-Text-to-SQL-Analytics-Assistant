@@ -1,4 +1,5 @@
 from functools import lru_cache
+from pathlib import Path
 from typing import List, Optional
 
 from pydantic import Field
@@ -9,7 +10,7 @@ class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
     model_config = SettingsConfigDict(
-        env_file=("../.env", ".env"),
+        env_file=(Path(__file__).resolve().parents[2] / ".env", Path(__file__).resolve().parents[1] / ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -32,8 +33,8 @@ class Settings(BaseSettings):
     cors_allow_origins: str = Field(default="", alias="CORS_ALLOW_ORIGINS")
 
     llm_access_token: Optional[str] = Field(default=None, alias="LLM_ACCESS_TOKEN")
-    rate_limit_per_minute: int = Field(default=10, alias="RATE_LIMIT_PER_MINUTE")
-    query_row_limit: int = Field(default=200, alias="QUERY_ROW_LIMIT")
+    rate_limit_per_minute: int = Field(default=10, ge=1, le=10000, alias="RATE_LIMIT_PER_MINUTE")
+    query_row_limit: int = Field(default=200, ge=1, le=10000, alias="QUERY_ROW_LIMIT")
     enable_matplotlib_export: bool = Field(default=False, alias="ENABLE_MATPLOTLIB_EXPORT")
 
     @property
@@ -41,10 +42,14 @@ class Settings(BaseSettings):
         return self.demo_mode or not (self.openai_api_key or self.groq_api_key or self.ollama_base_url)
 
     @property
+    def access_token_required(self) -> bool:
+        return not self.effective_demo_mode and bool(self.llm_access_token)
+
+    @property
     def allowed_origins(self) -> List[str]:
-        origins = [self.frontend_origin, "http://localhost:3000", "http://127.0.0.1:3000"]
+        origins = [self.frontend_origin.strip().rstrip("/"), "http://localhost:3000", "http://127.0.0.1:3000"]
         if self.cors_allow_origins:
-            origins.extend([origin.strip() for origin in self.cors_allow_origins.split(",") if origin.strip()])
+            origins.extend([origin.strip().rstrip("/") for origin in self.cors_allow_origins.split(",") if origin.strip()])
         return sorted(set(origins))
 
 

@@ -1,5 +1,8 @@
-from difflib import SequenceMatcher
+import re
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
+
+import sqlglot
 
 
 DEMO_SQL: Dict[str, Dict[str, str]] = {
@@ -13,6 +16,8 @@ SELECT
 FROM orders o
 JOIN payments p ON p.order_id = o.id
 WHERE p.status = 'paid'
+  AND o.order_date >= '2026-01-01'
+  AND o.order_date < '2027-01-01'
 GROUP BY substr(CAST(o.order_date AS TEXT), 1, 7)
 ORDER BY month
 """,
@@ -126,8 +131,8 @@ JOIN customers c ON c.id = o.customer_id
 JOIN regions r ON r.id = c.region_id
 JOIN payments p ON p.order_id = o.id
 WHERE p.status = 'paid'
-  AND o.order_date >= '2026-10-01'
-  AND o.order_date < '2026-11-01'
+  AND o.order_date >= '{{last_month_start}}'
+  AND o.order_date < '{{this_month_start}}'
 GROUP BY r.name
 ORDER BY revenue DESC
 """,
@@ -173,48 +178,83 @@ ORDER BY revenue DESC
 DEMO_QUESTIONS = [item["question"] for item in DEMO_SQL.values()]
 
 
-FOLLOW_UP_HINTS = [
-    (("group", "region"), "revenue_by_region"),
-    (("last month",), "last_month_region"),
-    (("bar chart",), "top_products"),
-    (("payment", "method"), "payment_methods"),
-    (("repeat", "customer"), "repeat_customers"),
-]
+DEMO_ALIASES = {
+    "monthly_revenue": ["show monthly revenue in 2026", "show total revenue by month in 2026", "revenue by month in 2026"],
+    "top_products": ["top products by revenue", "show top products by revenue", "show revenue by product"],
+    "revenue_by_region": ["revenue by region", "show total revenue by region", "what is total revenue by region", "create a table of revenue by region"],
+    "segment_aov": ["show average order value by customer segment", "average order value by customer segment"],
+    "unpaid_orders": ["show customers with pending or failed payments", "customers with pending or failed payments"],
+    "category_margin": ["show gross margin by product category", "gross margin by product category"],
+    "payment_methods": ["show revenue by payment method", "revenue by payment method"],
+    "last_month_region": ["show last month revenue by region", "last month revenue by region"],
+    "repeat_customers": ["show repeat customers by total spend", "repeat customers by total spend"],
+    "sales_managers": ["show revenue by sales manager", "revenue by sales manager"],
+}
 
 
 def normalize_question(question: str) -> str:
-    return " ".join(question.lower().strip().split())
+    return " ".join(re.findall(r"[a-z0-9]+", question.lower()))
 
 
-def plan_demo_query(question: str, memory: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def plan_demo_query(
+    question: str, memory: Optional[Dict[str, Any]] = None, today: Optional[date] = None
+) -> Dict[str, Any]:
     normalized = normalize_question(question)
-    for hints, key in FOLLOW_UP_HINTS:
-        if all(hint in normalized for hint in hints):
-            item = DEMO_SQL[key]
-            return {**item, "key": key, "matched": True, "match_score": 1.0}
+    today = today or datetime.now(timezone.utc).date()
+    this_month = today.replace(day=1)
+    last_month = (this_month - timedelta(days=1)).replace(day=1)
+    memory = memory or {}
 
-    best_key = None
-    best_score = 0.0
+    def matched(key: str) -> Dict[str, Any]:
+        item = DEMO_SQL[key]
+        sql = item["sql"].replace("{{last_month_start}}", last_month.isoformat())
+        sql = sql.replace("{{this_month_start}}", this_month.isoformat())
+        chart = "table" if normalized.startswith("create a table of ") else item["chart"]
+        return {**item, "sql": sql, "chart": chart, "key": key, "matched": True, "match_score": 1.0}
+
+    chart = re.fullmatch(r"(?:plot|show|display)(?: this| it)?(?: as)?(?: a)? (bar|line|pie) chart", normalized)
+    if chart and memory.get("last_sql"):
+        return {"sql": memory["last_sql"], "chart": chart.group(1), "key": "followup_chart", "matched": True, "match_score": 1.0}
+
+    # Demo mode supports known requests, never a low-similarity guess which can
+    # silently ignore filters, years, or dimensions in the user's question.
     for key, item in DEMO_SQL.items():
-        score = SequenceMatcher(None, normalized, normalize_question(item["question"])).ratio()
-        tokens = set(normalized.split())
-        reference_tokens = set(normalize_question(item["question"]).split())
-        overlap = len(tokens & reference_tokens) / max(len(tokens | reference_tokens), 1)
-        score = max(score, overlap)
-        if score > best_score:
-            best_key = key
-            best_score = score
+        aliases = [item["question"], *DEMO_ALIASES.get(key, [])]
+        if normalized in {normalize_question(alias) for alias in aliases}:
+            return matched(key)
 
-    if best_key and best_score >= 0.22:
-        item = DEMO_SQL[best_key]
-        return {**item, "key": best_key, "matched": True, "match_score": round(best_score, 3)}
-
-    item = DEMO_SQL["monthly_revenue"]
+    group_region = normalized in {"now group it by region", "group it by region", "now group by region"}
+    filter_month = normalized in {"show only last month", "now show only last month", "filter to last month"}
+    if (group_region or filter_month) and memory.get("last_sql") and memory.get("last_question"):
+        previous = plan_demo_query(memory["last_question"], today=today)
+        if previous["matched"]:
+            try:
+                reviewed = sqlglot.parse_one(memory["last_sql"])
+                expected = sqlglot.parse_one(previous["sql"])
+                reviewed.set("limit", None)
+                expected.set("limit", None)
+                if reviewed == expected:
+                    if group_region and previous["key"] in {
+                        "monthly_revenue", "top_products", "revenue_by_region", "last_month_region", "sales_managers"
+                    }:
+                        plan = matched("revenue_by_region")
+                        tree = sqlglot.parse_one(plan["sql"])
+                        tree.set("where", reviewed.args.get("where"))
+                        return {**plan, "sql": tree.sql()}
+                    if filter_month:
+                        date_column = "p.payment_date" if previous["key"] == "payment_methods" else "o.order_date"
+                        filtered = sqlglot.parse_one(previous["sql"]).where(
+                            f"{date_column} >= '{last_month.isoformat()}' AND {date_column} < '{this_month.isoformat()}'"
+                        )
+                        return {**previous, "sql": filtered.sql(), "key": "followup_last_month"}
+            except (ValueError, sqlglot.errors.SqlglotError):
+                pass
     return {
-        **item,
-        "key": "monthly_revenue",
+        "sql": None,
+        "chart": "table",
+        "key": None,
         "matched": False,
-        "match_score": round(best_score, 3),
-        "error": "Demo mode supports the predefined business questions shown in the UI.",
+        "match_score": 0.0,
+        "error": "Demo mode cannot reliably answer this request. Choose a listed demo question, edit its SQL, or enable an LLM provider. Chart-only follow-ups require a previously completed query.",
     }
 

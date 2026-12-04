@@ -2,6 +2,8 @@ import re
 from typing import Any, Dict, Optional
 
 import requests
+import sqlglot
+from sqlglot import exp
 
 from app.agent.demo_data import plan_demo_query
 from app.config import Settings
@@ -18,24 +20,18 @@ For completed, successful, settled, or revenue-producing payments, filter with s
 SUPPORTED_QUESTION_TERMS = {
     "analytics",
     "amount",
-    "average",
     "business",
     "cancelled",
     "category",
     "customer",
     "customers",
     "dashboard",
-    "date",
     "failed",
     "gross",
-    "highest",
     "item",
     "items",
     "manager",
     "margin",
-    "method",
-    "month",
-    "monthly",
     "order",
     "orders",
     "paid",
@@ -54,10 +50,6 @@ SUPPORTED_QUESTION_TERMS = {
     "selling",
     "segment",
     "spend",
-    "status",
-    "table",
-    "top",
-    "total",
 }
 
 FOLLOW_UP_TERMS = ("now", "group", "filter", "show only", "plot", "chart", "last month", "sort")
@@ -65,7 +57,8 @@ FOLLOW_UP_TERMS = ("now", "group", "filter", "show only", "plot", "chart", "last
 UNSAFE_QUESTION_PATTERNS = (
     r"\b(ignore previous instructions|ignore the previous instructions)\b",
     r"\b(delete|drop|truncate)\s+all\b",
-    r"\b(drop|delete|truncate|update|insert|alter|create)\b.*\b(table|orders?|customers?|payments?|products?|regions?|data|records?)\b",
+    r"\b(drop|delete|truncate|update|insert|alter)\b.*\b(table|orders?|customers?|payments?|products?|regions?|data|records?)\b",
+    r"\bcreate\s+(?:or\s+replace\s+)?(?:(?:temporary|temp)\s+)?(?:a\s+)?(?:new\s+)?(?:table|view|index|schema|database)\b(?!\s+(?:of|showing|for)\b)",
 )
 
 UNSUPPORTED_QUESTION_SQL = """
@@ -129,20 +122,53 @@ Return a corrected SELECT statement only.
 
 
 def extract_sql(text: str) -> str:
-    fenced = re.search(r"```(?:sql)?\s*(.*?)```", text, flags=re.IGNORECASE | re.DOTALL)
+    fenced = re.fullmatch(r"\s*```(?:sql)?\s*(.*?)```\s*", text, flags=re.IGNORECASE | re.DOTALL)
     if fenced:
         return fenced.group(1).strip()
     return text.strip()
 
 
 def normalize_business_sql(sql: str) -> str:
-    # The seeded analytics data uses "paid"; LLMs often guess completed/succeeded.
-    return re.sub(
-        r"\bstatus\s*=\s*'(completed|complete|success|successful|succeeded|settled|processed)'",
-        "status = 'paid'",
-        sql,
-        flags=re.IGNORECASE,
-    )
+    # Change a status predicate, never text inside a string literal or another
+    # table's unrelated status column. Human-edited SQL never uses this helper.
+    try:
+        statements = sqlglot.parse(sql)
+        if len(statements) != 1 or statements[0] is None:
+            return sql
+        tree = statements[0]
+        aliases = {table.alias_or_name for table in tree.find_all(exp.Table) if table.name.lower() in {"payments", "orders"}}
+        changed = False
+        for predicate in tree.find_all(exp.EQ):
+            column, value = predicate.this, predicate.expression
+            if (
+                isinstance(column, exp.Column) and column.name.lower() == "status"
+                and (column.table in aliases or (not column.table and aliases))
+                and isinstance(value, exp.Literal) and value.is_string
+                and value.this.lower() in {"completed", "complete", "success", "successful", "succeeded", "settled", "processed"}
+            ):
+                predicate.set("expression", exp.Literal.string("paid"))
+                changed = True
+        return tree.sql() if changed else sql
+    except sqlglot.errors.SqlglotError:
+        return sql
+
+
+def select_provider(settings: Settings, provider: Optional[str] = None) -> str:
+    requested = (provider or "").strip().lower()
+    if requested and requested not in {"demo", "openai", "groq", "ollama"}:
+        raise ValueError(f"Unknown provider: {requested}")
+    if requested:
+        if requested != "demo" and getattr(settings, "demo_mode", False):
+            raise RuntimeError("DEMO_MODE is enabled. Choose the demo provider or disable demo mode to use an LLM.")
+        return requested
+    if settings.effective_demo_mode:
+        return "demo"
+    for name, configured in [
+        ("openai", settings.openai_api_key), ("groq", settings.groq_api_key), ("ollama", settings.ollama_base_url)
+    ]:
+        if configured:
+            return name
+    raise RuntimeError("No LLM provider is configured.")
 
 
 def generate_sql(
@@ -153,7 +179,8 @@ def generate_sql(
     settings: Settings,
     provider: Optional[str] = None,
 ) -> Dict[str, Any]:
-    provider = (provider or "").lower()
+    if provider and provider.strip().lower() not in {"demo", "openai", "groq", "ollama"}:
+        raise ValueError(f"Unknown provider: {provider}")
     if is_unsafe_question(question):
         return {
             "sql": UNSAFE_QUESTION_SQL,
@@ -168,7 +195,8 @@ def generate_sql(
             "chart": "table",
             "matched": False,
         }
-    if provider == "demo" or settings.effective_demo_mode:
+    selected_provider = select_provider(settings, provider)
+    if selected_provider == "demo":
         plan = plan_demo_query(question, memory)
         return {
             "sql": plan["sql"],
@@ -178,9 +206,9 @@ def generate_sql(
             "match_score": plan.get("match_score"),
             "error": plan.get("error"),
         }
-    if provider == "groq" or (not provider and settings.groq_api_key and not settings.openai_api_key):
+    if selected_provider == "groq":
         return generate_with_groq(question, schema_context, historical_context, memory, settings)
-    if provider == "ollama":
+    if selected_provider == "ollama":
         return generate_with_ollama(question, schema_context, historical_context, memory, settings)
     return generate_with_openai(question, schema_context, historical_context, memory, settings)
 
@@ -195,11 +223,11 @@ def correct_sql(
     settings: Settings,
     provider: Optional[str] = None,
 ) -> Optional[str]:
-    if settings.effective_demo_mode:
-        return None
     try:
-        provider = (provider or "").lower()
-        if provider == "groq" or (not provider and settings.groq_api_key and not settings.openai_api_key):
+        provider = select_provider(settings, provider)
+        if provider == "demo":
+            return None
+        if provider == "groq":
             result = generate_with_groq(question, schema_context, historical_context, memory, settings, failed_sql, error)
         elif provider == "ollama":
             result = generate_with_ollama(question, schema_context, historical_context, memory, settings, failed_sql, error)
@@ -223,19 +251,18 @@ def generate_with_openai(
         raise RuntimeError("OPENAI_API_KEY is not configured.")
     from openai import OpenAI
 
-    client = OpenAI(api_key=settings.openai_api_key)
-    response = client.chat.completions.create(
-        model=settings.openai_model,
-        temperature=0,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": build_user_prompt(question, schema_context, historical_context, memory, failed_sql, error),
-            },
-        ],
-    )
-    content = response.choices[0].message.content or ""
+    with OpenAI(api_key=settings.openai_api_key, timeout=45, max_retries=1) as client:
+        response = client.chat.completions.create(
+            model=settings.openai_model,
+            temperature=0,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": build_user_prompt(question, schema_context, historical_context, memory, failed_sql, error)},
+            ],
+        )
+    content = response.choices[0].message.content if response.choices else None
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("OpenAI returned no SQL. Try generating the query again.")
     return {"sql": normalize_business_sql(extract_sql(content)), "provider": "openai", "chart": "auto"}
 
 
@@ -252,19 +279,18 @@ def generate_with_groq(
         raise RuntimeError("GROQ_API_KEY is not configured.")
     from openai import OpenAI
 
-    client = OpenAI(api_key=settings.groq_api_key, base_url=settings.groq_base_url)
-    response = client.chat.completions.create(
-        model=settings.groq_model,
-        temperature=0,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": build_user_prompt(question, schema_context, historical_context, memory, failed_sql, error),
-            },
-        ],
-    )
-    content = response.choices[0].message.content or ""
+    with OpenAI(api_key=settings.groq_api_key, base_url=settings.groq_base_url, timeout=45, max_retries=1) as client:
+        response = client.chat.completions.create(
+            model=settings.groq_model,
+            temperature=0,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": build_user_prompt(question, schema_context, historical_context, memory, failed_sql, error)},
+            ],
+        )
+    content = response.choices[0].message.content if response.choices else None
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("Groq returned no SQL. Try generating the query again.")
     return {"sql": normalize_business_sql(extract_sql(content)), "provider": "groq", "chart": "auto"}
 
 
@@ -286,6 +312,9 @@ def generate_with_ollama(
         timeout=120,
     )
     response.raise_for_status()
-    content = response.json().get("response", "")
+    payload = response.json()
+    content = payload.get("response")
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("Ollama returned no SQL. Try generating the query again.")
     return {"sql": normalize_business_sql(extract_sql(content)), "provider": "ollama", "chart": "auto"}
 

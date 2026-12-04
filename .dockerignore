@@ -7,4 +7,14 @@ __pycache__
 *.pyc
 .pytest_cache
 *.db
+.env.*
+**/.env
+**/.env.*
+**/.venv
+**/.test_deps
+**/test-results
+**/playwright-report
+**/*.sqlite
+**/*.sqlite3
+**/*.tsbuildinfo
 

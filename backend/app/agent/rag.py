@@ -33,9 +33,18 @@ def retrieve_schema_context(question: str, engine: Engine, top_k: int = 5) -> st
         key=lambda item: item[0],
         reverse=True,
     )
-    selected = [doc for score, doc in ranked[:top_k] if score > 0]
-    if not selected:
-        selected = docs[:top_k]
+    # Even a zero-overlap table may be the bridge needed for a join (orders ->
+    # customers -> regions). Include the available schema up to the requested
+    # budget, then include referenced tables so foreign keys are usable.
+    selected = [doc for _, doc in ranked[:max(1, top_k)]]
+    by_name = {doc["table"]: doc for doc in docs}
+    selected_names = {doc["table"] for doc in selected}
+    for doc in selected:
+        for foreign_key in doc["foreign_keys"]:
+            referenced = foreign_key["references"].split("(", 1)[0]
+            if referenced in by_name and referenced not in selected_names:
+                selected.append(by_name[referenced])
+                selected_names.add(referenced)
     return "\n".join(format_schema_doc(doc) for doc in selected)
 
 
@@ -49,12 +58,13 @@ def retrieve_historical_queries(question: str, session_id: str, db: Session, top
             query_runs.c.result_json,
         )
         .where(query_runs.c.session_id == session_id)
+        .where(query_runs.c.status == "completed")
         .order_by(desc(query_runs.c.created_at))
         .limit(20)
     ).all()
     candidates: List[tuple[float, str]] = []
     for row in rows:
-        sql = row.final_sql or row.generated_sql
+        sql = row.final_sql
         if not sql:
             continue
         text = f"{row.question}\n{sql}"
